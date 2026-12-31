@@ -815,9 +815,9 @@ Content build_content(const Settings& s, const Env& env) {
         t.rows.push_back(section(22, "LIGHTING"));
         const std::vector<std::string> levels = {"Off", "Low", "Medium", "High"};
         t.rows.push_back(choice(kRowBoostLight, "BOOST LIGHT", levels, std::size_t(std::clamp(s.boost_light, 0, 3)),
-                                "Boost flames light nearby surfaces."));
+                                "Light from boost flames. Low is subtle, Medium is noticeable and High is very bright."));
         t.rows.push_back(choice(kRowSparkLight, "SPARK LIGHT", levels, std::size_t(std::clamp(s.spark_light, 0, 3)),
-                                "Sparks light nearby surfaces."));
+                                "Light from sparks. Low is subtle, Medium is noticeable and High is very bright."));
         t.rows.push_back(section(21, "CRASHES"));
         // effects2: Off / Low / Medium / High; High is the game's whole set, Low and Medium draw a share of the particles
         t.rows.push_back(choice(kRowSparks, "SPARKS", levels, std::size_t(std::clamp(s.sparks, 0, 3)),

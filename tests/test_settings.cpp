@@ -76,6 +76,8 @@ TEST(boost_light_is_opt_in) {
             if (r.id == 50) {
                 ++seen;
                 CHECK(t.label == "EFFECTS" && r.label == "BOOST LIGHT" && r.value == 0);
+                for (const char* level : {"Low", "Medium", "High"})
+                    CHECK(r.description.find(level) != std::string::npos);
                 for (const char* code : {"FR", "GE", "IT", "SP", "DU", "SW", "JA"}) {
                     CHECK(translate_text(r.label, code) != r.label);
                     CHECK(translate_text(r.description, code) != r.description);
@@ -105,6 +107,8 @@ TEST(spark_light_is_opt_in) {
             if (r.id == 51) {
                 ++seen;
                 CHECK(t.label == "EFFECTS" && r.label == "SPARK LIGHT" && r.value == 0);
+                for (const char* level : {"Low", "Medium", "High"})
+                    CHECK(r.description.find(level) != std::string::npos);
                 for (const char* code : {"FR", "GE", "IT", "SP", "DU", "SW", "JA"}) {
                     CHECK(translate_text(r.label, code) != r.label);
                     CHECK(translate_text(r.description, code) != r.description);
