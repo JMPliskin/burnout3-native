@@ -595,7 +595,9 @@ struct CarFragmentUniforms { float env_colour[4], mode[4], to_sun[4], sun_colour
                              float sph_x[4], sph_y[4], sph_z[4];   // spheremap: the env basis (car.frag)
                              float wet2[4];      // rainwet: the beads' share, the car's speed, 1 a wheel's draw, the time
                              float incar[4];     // incar: x 1 the view's own car from inside
-                             float incar2[4]; }; // incar: x the cabin's cut height
+                             float incar2[4];    // incar: x the cabin's cut height
+                             float spark_info[4];
+                             SparkStreak streaks[24]; };
 // The GS frame: half intensity like the PS2's render buffer, float so the frame alpha (As / 128, read by the
 // full-screen specular pass) is not clamped at 1.
 // bloom2: the SOFT level's share of the game's bloom intensity (before the screen blend)
@@ -2217,7 +2219,7 @@ private:
             float inv[16], eye[4];
             LightGroup pair;
         };
-        static_assert(sizeof(Payload) == 3792);
+        static_assert(sizeof(Payload) == 3920);
         Payload u{};
         if (!depth_src_ || !mat4_invert(fp.view_proj, u.inv)) return;
         for (int k = 0; k < 3; ++k) u.eye[k] = fp.eye[k];
@@ -2235,7 +2237,7 @@ private:
             bool full = false;
             for (int i = 0; i < 8; ++i) {
                 float p[3];
-                const float radius = 4.66f;
+                const float radius = g.tint[3] == 4.f ? g.lamp[0][3] + .01f : 4.66f;
                 for (int k = 0; k < 3; ++k)
                     p[k] = (i & (1 << k)) ? std::max(g.lamp[0][k], b[k]) + radius : std::min(g.lamp[0][k], b[k]) - radius;
                 float w = m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15];
@@ -5260,6 +5262,26 @@ private:
         fu.incar[2] = c.inside_cut;
         fu.incar[3] = c.inside_cut_z;
         fu.incar2[0] = c.inside_cut_y;
+        if (!env_face_ && !dof && !c.wheel && fp.effect_lights && !fp.effect_lights->streaks.empty()) {
+            fu.spark_info[1] = fp.effect_lights->paint_gain;
+            int count = 0;
+            for (const auto& item : fp.effect_lights->streaks) {
+                float d2 = 0;
+                for (int k = 0; k < 3; ++k) {
+                    const float offset = it.model[12 + k] - item.head[k];
+                    d2 += offset * offset;
+                }
+                if (d2 > 100.f) continue;
+                auto& seg = fu.streaks[count++];
+                seg = item;
+                for (int k = 0; k < 3; ++k) {
+                    seg.head[k] -= fp.eye[k];
+                    seg.tail[k] -= fp.eye[k];
+                }
+                if (count == 24) break;
+            }
+            fu.spark_info[0] = float(count);
+        }
         SDL_PushGPUFragmentUniformData(cmd, 0, &fu, sizeof fu);
         ++stats_.draws;
         SDL_DrawGPUIndexedPrimitives(pass, it.index_count, 1, it.first_index, 0, 0);

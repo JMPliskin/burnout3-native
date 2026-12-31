@@ -14,6 +14,7 @@ layout(set = 3, binding = 0, std140) uniform Rays {
     vec4 box[32];
     vec4 tint;
     vec4 centre;
+    vec4 sparks[8];
     vec4 side;
 };
 vec3 world(vec2 uv, float z) {
@@ -81,6 +82,9 @@ vec3 turboLight(int i, vec3 p, vec3 n, vec3 v, vec3 l, float dd, float nl) {
         hue = tint.rgb;
     else if (tint.w > 1.5)
         hue = mix(vec3(1., .24, .065), vec3(1., .036, .01), radius);
+    // A narrow reflection of the flame, stronger on a wet receiver.
+    float alignment = clamp(dot(reflect(-v, n), l), 0., 1.);
+    response += pow(alignment, mix(20., 56., meta.z)) * (1.1 + 2.6 * meta.z);
     vec3 contribution = hue * energy * response;
     // Bound the added luminance even for custom flame colours.
     float graze = 1. - clamp(dot(n, v), 0., 1.);
@@ -93,14 +97,79 @@ vec3 turboLight(int i, vec3 p, vec3 n, vec3 v, vec3 l, float dd, float nl) {
     return contribution * min(1.30, .78 * min(lamp[i].w, 1.) * reference / max(dot(contribution, Y), 1.e-7));
 }
 
+vec3 sparkDelta(vec3 p, vec3 n, vec3 v, vec3 c) {
+    float air = 0., road = 0., glints = 0.;
+    vec3 reflected = reflect(-v, n);
+    for (int k = 0; k < int(tint.x); k++) {
+        vec4 s = sparks[k];
+        vec3 ray = s.xyz - p;
+        float dd = dot(ray, ray), power = abs(s.w);
+        bool contact = s.w < 0.;
+        float radius = contact ? 1.62 : 1.54 + 1.48 * power;
+        if (dd >= radius * radius || dd < .00001 || power < .001) continue;
+        float nl = max(0., (dot(n, ray) + .045) * inversesqrt(.015 + dd));
+        if (nl < .005) continue;
+        float fall = 1. - dd / (radius * radius);
+        float e = power * fall * fall * nl / (.16 + dd);
+        if (contact) e *= smoothstep(.55, .88, n.y) * (1. - smoothstep(.22, .44, abs(ray.y)));
+        if (e < .003 && fall < .05) continue;
+        vec3 origin = p + .035 * n, path = s.xyz - origin;
+        float d = length(path);
+        if (d > .115 && blocked(origin, path / d, d - .055)) continue;
+        // The narrow glint and the wash share the same visibility result.
+        vec3 l = ray * inversesqrt(dd);
+        float wet = meta.z * smoothstep(.15, .80, abs(n.y));
+        float alignment = clamp(dot(l, reflected), 0., 1.);
+        float lobe = pow(alignment, mix(22., 88., wet));
+        vec2 along = reflected.xz / max(.001, length(reflected.xz));
+        float axial = dot(ray.xz, along);
+        float across = dot(ray.xz, vec2(-along.y, along.x));
+        float spread = wet * smoothstep(.32, .75, n.y) * smoothstep(.05, .46, axial)
+                     * exp2(-across * across / (.018 + .016 * dd) - 5. * abs(reflected.y - l.y));
+        if (!contact || e > 0.)
+            glints += power * fall * (fall * lobe * mix(.36, 1.62, wet) + 1.62 * spread) / (1. + .32 * dd);
+        // A broad glint for wet horizontal receivers. Leave the existing SSR pass untouched.
+        vec3 h = normalize(ray * inversesqrt(dd) + v);
+        e *= 1. + meta.z * .42 * pow(clamp(dot(n, h), 0., 1.), 18.) * smoothstep(.6, .95, n.y);
+        if (contact)
+            road += e;
+        else
+            air += e;
+    }
+    if (road > 0.) air = mix(air, .055 * (1. - exp2(-3. * air)), smoothstep(0., .045, road));
+    float sum = air + .66 * (1. - exp2(-3.43 * road));
+    vec3 gain = (.20 + .80 * sqrt(c)) * vec3(1., .47, .11);
+    vec3 delta = .65 * gain * (1. - exp2(-1.84 * sum));
+    delta += vec3(1., .57, .19) * (.65 * (1. - exp2(-2.35 * glints)));
+    // Compress only the top of the response when several glints coincide.
+    // Leave room for the original streaks and the native bloom pass.
+    vec3 room = 1. - c;
+    vec3 added = meta.w * delta * (1. - smoothstep(vec3(.74), vec3(1.), c));
+    vec3 peak = max(added - .6 * room, vec3(0.));
+    return min(room, added - peak * peak / (.38 * room + peak + 1.e-6));
+}
+
 void main() {
     ivec2 ip = ivec2(gl_FragCoord.xy), sz = textureSize(depth, 0);
     float z = texelFetch(depth, ip, 0).r;
     if (z <= 0.) discard;
     vec2 stepUV = 1. / vec2(sz), uv = gl_FragCoord.xy * stepUV;
     vec3 P = world(uv, z);
-    float reach = 4.65;
+    bool spark = tint.w == 4.;
+    float reach = spark ? lamp[0].w : 4.65;
     if (distance(P, lamp[0].xyz) > reach && (lamp[1].w == 0. || distance(P, lamp[1].xyz) > reach)) discard;
+    if (spark) {
+        bool nearLight = false;
+        for (int i = 0; i < int(tint.x); i++) {
+            float r = sparks[i].w < 0. ? 1.62 : 1.54 + 1.48 * sparks[i].w;
+            vec3 delta = P - sparks[i].xyz;
+            if (dot(delta, delta) < r * r) {
+                nearLight = true;
+                break;
+            }
+        }
+        if (!nearLight) discard;
+    }
     vec3 dx = offsetPos(ip, ivec2(1, 0), z, vec2(stepUV.x, 0), sz - 1, uv) - P;
     vec3 dy = offsetPos(ip, ivec2(0, 1), z, vec2(0, stepUV.y), sz - 1, uv) - P;
     vec3 N = cross(dy, dx);
@@ -108,6 +177,11 @@ void main() {
     vec3 V = normalize(eye.xyz - P);
     N = normalize(N);
     if (dot(N, V) < 0.) N = -N;
+    if (spark) {
+        vec3 src = clamp(texelFetch(colour, ip, 0).rgb * (255. / 128.), 0., 1.);
+        out_color = vec4(sparkDelta(P, N, V, src) * (128. / 255.), 0.);
+        return;
+    }
     vec3 exhaust = vec3(0.);
     for (int i = 0; i < 2; ++i) {
         if (lamp[i].w <= 0.) continue;
@@ -127,5 +201,6 @@ void main() {
     vec3 e = exhaust;
     e *= vec3(.022 + .021 * smoothstep(.0, .08, max(base.r, max(base.g, base.b)))) + .25 * sqrt(base);
     vec3 lit = base + (1. - base) * (1. - exp(-e));
-    out_color = vec4(max(vec3(0.), pow(lit, vec3(1. / 2.2)) - c) * (128. / 255.), 0.);
+    vec3 added = max(vec3(0.), pow(lit, vec3(1. / 2.2)) - c);
+    out_color = vec4(min(1. - c, meta.w * added) * (128. / 255.), 0.);
 }
