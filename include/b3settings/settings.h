@@ -116,6 +116,7 @@ struct Settings {
     // extraparticles (remaster-features §10): EXTRA PARTICLES, drawn only, off by default: more sparks, crash debris, smoke,
     // dust, glass and fire (moved copies of the game's own particles, b3replay/sparks.h kExtra*). ini: `extra_particles`
     bool extra_particles = false;
+    bool boost_light = false;
     bool damage = true;               // the game's deformation drawn (else pristine bodywork; physics untouched)
     bool glass_damage = true;         // cracked / broken glass drawn (else intact)
     // Camera (drawn only: the game's camera is retail; the view's tangents scaled, the eye dollied)

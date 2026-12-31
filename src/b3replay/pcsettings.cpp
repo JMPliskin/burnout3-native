@@ -35,6 +35,7 @@ void apply_view(View& v, const b3settings::Settings& s) {
         e->scrapes = s.scrapes;
         e->popcorn = s.popcorn;
         e->extra = s.extra_particles;   // extraparticles
+        e->boost_light = s.boost_light;
     }
     v.show_sun = s.sun;
     v.show_coronas = s.coronas;

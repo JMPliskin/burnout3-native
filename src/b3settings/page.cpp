@@ -31,6 +31,7 @@ enum : std::uint32_t {
     kRowMsaa = 20, kRowFilter, kRowHd, kRowCarDetail, kRowShadows, kRowSkids, kRowSpecular, kRowSun, kRowCoronas, kRowDither, kRowWholeTrack,
     kRowBlur = 40, kRowRadial, kRowBloom, kRowPost, kRowSparks, kRowScrapes, kRowPopcorn, kRowDamage, kRowGlass,
     kRowExtraParticles = 49,   // extraparticles (EFFECTS > CRASHES, after CRASH DEBRIS)
+    kRowBoostLight = 50,
     kRowFov = 60, kRowFovCorrection, kRowCameraDistance, kRowCameraHeight,   // 62 / 63: 1.1 chase camera
     kRowGlyphs = 81, kRowSkipHint, kRowElsewhere, kRowDateFormat = 85,
     kRowPlaylistMode = 90, kRowOtherMusicApps,   // kRowOtherMusicApps = 91: nowplaying1
@@ -806,6 +807,7 @@ Content build_content(const Settings& s, const Env& env) {
         t.rows.push_back(toggle(kRowBlur, "MOTION BLUR", s.motion_blur, "The game's speed blur."));
         t.rows.push_back(slider(kRowRadial, "BOOST BLUR", 11, std::size_t(std::clamp(s.radial_blur, 0, 100) / 10),
                                 std::to_string(std::clamp(s.radial_blur, 0, 100) / 10 * 10) + "%", "The radial blur while boosting. 50% is the default."));
+        t.rows.push_back(toggle(kRowBoostLight, "BOOST LIGHT", s.boost_light, "Boost flames light nearby surfaces."));
         t.rows.push_back(choice(kRowBloomLevel, "BLOOM", {"Off", "Soft", "Standard"}, s.bloom ? std::size_t(std::clamp(s.bloom_level, 1, 2)) : 0,
                                 "The glow around bright lights. Soft: a gentle glow that keeps the detail of signs and sky. Standard: the game's own, strong glow."));
         t.rows.push_back(choice(kRowPost, "POST QUALITY", {"PS2", "PC"}, s.post_pc ? 1 : 0,
@@ -2340,6 +2342,7 @@ bool apply_edit(Settings& s, const Edit& e) {
     case kRowHdrHighlights: s.hdr_highlights = v != 0 ? 1 : 0; return true;
     case kRowDamage: s.damage = v != 0; return true;
     case kRowGlass: s.glass_damage = v != 0; return true;
+    case kRowBoostLight: s.boost_light = v != 0; return true;
     case kRowExtraParticles: s.extra_particles = v != 0; return true;   // extraparticles
     case kRowFov: s.fov = fov_of_level(v); return true;
     case kRowFovCorrection: s.fov_correction = v != 0; return true;

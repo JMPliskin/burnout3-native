@@ -67,6 +67,30 @@ TEST(defaults_are_main_and_the_high_preset) {
     CHECK(!with_preset(d, Preset::kPs2).whole_track && with_preset(d, Preset::kLow).whole_track);   // PS2 streaming: PS2 only
 }
 
+TEST(boost_light_is_opt_in) {
+    Settings d{}, edited{};
+    CHECK(!d.boost_light);
+    int seen = 0;
+    for (const Tab& t : build_content(d, env_hd(true)).tabs)
+        for (const Row& r : t.rows)
+            if (r.id == 50) {
+                ++seen;
+                CHECK(t.label == "EFFECTS" && r.label == "BOOST LIGHT" && r.value == 0);
+                for (const char* code : {"FR", "GE", "IT", "SP", "DU", "SW", "JA"}) {
+                    CHECK(translate_text(r.label, code) != r.label);
+                    CHECK(translate_text(r.description, code) != r.description);
+                }
+                CHECK(apply_edit(edited, Edit{r.id, 1, 0, false}) && edited.boost_light);
+            }
+    CHECK(seen == 1 && from_ini(to_ini(edited)).boost_light);
+    CHECK(!with_preset(edited, Preset::kPs2).boost_light && !with_preset(edited, Preset::kLow).boost_light);
+    edited.battery_saver = false;
+    CHECK(on_battery(edited).boost_light);
+    edited.battery_saver = true;
+    CHECK(!on_battery(edited).boost_light);
+    CHECK(apply_edit(edited, Edit{50, 0, 0, false}) && !edited.boost_light);
+}
+
 TEST(extra_particles_off_by_default_and_in_the_light_presets) {
     using namespace b3settings;
     const Settings d{};
