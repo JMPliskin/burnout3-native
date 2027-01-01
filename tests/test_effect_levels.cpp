@@ -104,6 +104,122 @@ struct Sparks {
 
 }  // namespace
 
+TEST(small_spark_trail_requires_one_active_normal_bank_with_bounded_work) {
+    using b3replay::small_spark_trail;
+    Sparks s;
+    CHECK(small_spark_trail(s.c));
+    CHECK(small_spark_trail(s.c, b3replay::kExtraSparkClones));
+    CHECK(!small_spark_trail(s.c, -1));
+    CHECK(!small_spark_trail(s.c, b3replay::kExtraSparkClones + 1));
+    s.c.sparks[1] = s.c.sparks[0];
+    CHECK(!small_spark_trail(s.c));
+    CHECK(!small_spark_trail(s.c, b3replay::kExtraSparkClones));
+    s.c.sparks[1].reset();
+    s.c.spark_statics[0xC] = 1;
+    CHECK(!small_spark_trail(s.c));
+    CHECK(!small_spark_trail(s.c, b3replay::kExtraSparkClones));
+    s.c.spark_statics[0xC] = 0;
+    s.c.history_valid = false;
+    CHECK(!small_spark_trail(s.c));
+    CHECK(!small_spark_trail(s.c, b3replay::kExtraSparkClones));
+    s.c.history_valid = true;
+    auto bank = std::make_shared<b3replay::SparkArrayState>(*s.c.sparks[0]);
+    s.c.sparks[0] = bank;
+    bank->rec[0][0].resize(151 * 0x90);
+    CHECK(small_spark_trail(s.c, b3replay::kExtraSparkClones));
+    bank->rec[0][0].resize(240 * 0x90);
+    CHECK(small_spark_trail(s.c, b3replay::kExtraSparkClones));
+    CHECK(small_spark_trail(s.c));
+    bank->rec[0][0].resize(241 * 0x90);
+    CHECK(!small_spark_trail(s.c));
+    CHECK(!small_spark_trail(s.c, b3replay::kExtraSparkClones));
+    bank->rec[0][0].clear();
+    CHECK(!small_spark_trail(s.c));
+    CHECK(!small_spark_trail(s.c, b3replay::kExtraSparkClones));
+    s.c.sparks[0].reset();
+    CHECK(!small_spark_trail(s.c));
+    CHECK(!small_spark_trail(s.c, b3replay::kExtraSparkClones));
+}
+
+TEST(current_spark_trail_matches_a_fresh_build_across_history_and_ring_changes) {
+    Sparks s;
+    b3replay::SparkTrailCache cache;
+    for (int tick = 0; tick < 40; ++tick) {   // wrap the 17 intervals twice
+        auto h = std::make_shared<b3replay::SparkHistory>();
+        std::memcpy(h->data() + 0x60, s.c.history->data(), 17 * 0x60);
+        std::uint8_t rec[0x230];
+        camera(rec, 0.02f * float(tick));
+        auto f = b3asset::spark_frame_set(rec, 10.0f + float(tick + 1) / 60.0f);
+        std::memcpy(h->data(), f.row, 0x60);
+        if (tick == 23) {   // a camera cut in the history
+            camera(rec, -1.0f);
+            f = b3asset::spark_frame_set(rec, 10.0f + float(tick) / 60.0f);
+            std::memcpy(h->data() + 0x60, f.row, 0x60);
+        }
+        s.c.history = h;
+        auto bank = std::make_shared<b3replay::SparkArrayState>(*s.c.sparks[0]);
+        auto put = [](std::uint8_t* dst, float x) { std::memcpy(dst, &x, 4); };
+        if (tick == 5) put(bank->rec[0][0].data() + 16, 1.25f);   // a single changed position
+        if (tick == 9) put(bank->params + 0x50, -3.0f);           // gravity
+        if (tick == 12) put(bank->params + 0x58, 0.08f);         // width
+        if (tick == 15) put(bank->params + 0x74, 0.5f);          // texture range
+        if (tick == 21) put(bank->params + 0x5C, 0.50f);         // longer history
+        if (tick == 29) put(bank->rec[0][0].data(), -9999.0f);   // one slot dies
+        s.c.sparks[0] = bank;
+        const int level = tick < 17 ? 3 : tick < 20 ? 1 : tick < 25 ? 2 : 3;
+        std::vector<b3gfx::Vertex> a(1), b(1);
+        std::vector<u32> ia{0}, ib{0};
+        b3replay::SparkStats x, y;
+        CHECK(b3replay::build_sparks(s.c, s.cam914, a, ia, &x, level));
+        CHECK(b3replay::build_sparks(s.c, s.cam914, b, ib, &y, level, 0, &cache));
+        CHECK(x.segments == y.segments && x.culled == y.culled && x.quads == y.quads);
+        CHECK(ia == ib);
+        CHECK(a.size() == b.size() && !std::memcmp(a.data(), b.data(), a.size() * sizeof(a[0])));
+    }
+}
+
+TEST(crash_trails_and_extra_sparks_match_a_fresh_parallel_build) {
+    Sparks s;
+    auto bank = std::make_shared<b3replay::SparkArrayState>(*s.c.sparks[0]);
+    std::memcpy(bank->params + 0x64, bank->params + 0x60, 4);
+    std::memcpy(bank->head + 0x90, bank->head + 0x44, 4);
+    for (auto& rings : bank->rec)
+        for (auto& ring : rings) if (ring.empty()) ring = bank->rec[0][0];
+    b3replay::SparkTrailCache cache;
+    s.c.spark_statics[0xC] = 1;
+    for (int step = 0; step < 12; ++step) {
+        const int skip = step == 2 ? 3 : step == 4 ? 0 : 1;
+        for (int k = 0; k < skip; ++k) {
+            auto h = std::make_shared<b3replay::SparkHistory>();
+            std::memcpy(h->data() + 0x60, s.c.history->data(), 17 * 0x60);
+            std::uint8_t rec[0x230];
+            camera(rec, 0.01f * float(step));
+            auto f = b3asset::spark_frame_set(rec, 10.0f + float(step * 3 + k) / 180.0f);
+            std::memcpy(h->data(), f.row, 0x60);
+            s.c.history = h;
+        }
+        // Shrink and expand the active range. Also replace one crash record
+        // without advancing the camera, then change levels and clone count.
+        if (step == 4) {
+            bank = std::make_shared<b3replay::SparkArrayState>(*bank);
+            const float x = 1.75f;
+            std::memcpy(bank->rec[1][0].data() + 16, &x, 4);
+        }
+        for (int a = 0; a < 6; ++a) s.c.sparks[a] = (step == 5 && a != 0) ? nullptr : bank;
+        const int level = step == 7 ? 1 : step == 8 ? 2 : 3;
+        const int clones = step == 9 ? 0 : step == 10 ? 7 : 1;   // exceed the bound once
+        std::vector<b3gfx::Vertex> a(1), b(1);
+        std::vector<u32> ia{0}, ib{0};
+        b3replay::SparkStats x, y;
+        CHECK(b3replay::build_sparks(s.c, s.cam914, a, ia, &x, level, clones));
+        CHECK(b3replay::build_sparks(s.c, s.cam914, b, ib, &y, level, clones, &cache));
+        CHECK(x.banks == (step == 5 ? 2 : 12) && x.banks == y.banks);
+        CHECK(x.segments == y.segments && x.culled == y.culled && x.quads == y.quads);
+        CHECK(ia == ib);
+        CHECK(a.size() == b.size() && !std::memcmp(a.data(), b.data(), a.size() * sizeof(a[0])));
+    }
+}
+
 TEST(particle_share_is_stable_nested_and_the_right_size) {
     using b3replay::particle_id;
     using b3replay::particle_kept;

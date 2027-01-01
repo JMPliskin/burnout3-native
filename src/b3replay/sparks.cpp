@@ -103,8 +103,29 @@ void clone_blocks(std::uint32_t* words, int blocks, std::uint32_t base, int clon
         }
 }
 
+static constexpr std::size_t kDirectSparkBlocks = 512;
+
+bool small_spark_trail(const ContactFx& c, int clones) {
+    using namespace b3asset;
+    if (!c.sparks_valid || !c.history_valid || !c.history || c.spark_statics[0xC] || !c.sparks[0]) return false;
+    const auto now = rd32(c.history->data() + 0x50);
+    for (int i = 0; i < 6; ++i) {
+        const auto& s = c.sparks[i];
+        if (!s) continue;
+        const auto p = spark_params_from_guest(s->params);
+        const bool active = spark_array_renderable(p, now, rd32(s->head + 0x44), rd32(s->head + 0x90), false, nullptr);
+        if (active != (i == 0)) return false;
+    }
+    // Retain the original limit on the source bank. With extra particles,
+    // also bound the copies by the warm trail cache's direct-build limit.
+    if (clones < 0 || clones > kExtraSparkClones) return false;
+    std::size_t blocks = 0;
+    for (const auto& ring : c.sparks[0]->rec[0]) blocks += ring.size() / 0x90;
+    return blocks && blocks <= 4095 / 17 && blocks <= kDirectSparkBlocks / (1u + unsigned(clones));
+}
+
 bool build_sparks(const ContactFx& c, const std::uint32_t cam914[4], std::vector<b3gfx::Vertex>& verts, std::vector<std::uint32_t>& idx,
-                  SparkStats* stats, int level, int clones) {
+                  SparkStats* stats, int level, int clones, SparkTrailCache* cache) {
     using namespace b3asset;
     if (level <= 0) return false;
     if (!c.sparks_valid || !c.history_valid || !c.history) return false;
@@ -131,6 +152,7 @@ bool build_sparks(const ContactFx& c, const std::uint32_t cam914[4], std::vector
         std::vector<b3gfx::Vertex> v;
         std::vector<std::uint32_t> i;
         int segments = 0, culled = 0, quads = 0;
+        std::size_t start = 0;
     };
     std::vector<std::unique_ptr<SparkVuStatic>> statics;
     std::vector<Unit> units;
@@ -154,12 +176,46 @@ bool build_sparks(const ContactFx& c, const std::uint32_t cam914[4], std::vector
             if (!spark_bank_batches_from_chain(s->dma[b].data(), s->dma[b].size(), base, batches)) batches = spark_bank_batches(p, b == 1);
             if (stats) ++stats->banks;
             for (const SparkBatch& bt : batches) {
+                if (bt.blocks <= 0) continue;
                 const auto& rec = s->rec[b][bt.ring];
                 if (std::size_t(bt.first + bt.blocks) * 0x90 > rec.size()) continue;
                 units.push_back(Unit{statics.back().get(), s.get(), b, intervals, bt, std::uint32_t(a), std::uint32_t(bt.ring) * 65536u + std::uint32_t(bt.first) * 4u, {}, {}});
                 work += std::size_t(bt.blocks) * std::size_t(intervals) * std::size_t(1 + std::max(0, clones));
             }
         }
+    }
+    // Give each batch and each clone a disjoint range before starting the workers.
+    // The usual maximum is 1007 blocks, doubled with EXTRA PARTICLES. Larger
+    // captures use the uncached path instead of growing the cache indefinitely.
+    const std::size_t copies = 1u + std::size_t(std::max(0, clones));
+    std::size_t blocks = 0, previous = 0;
+    int shift = 17;
+    if (cache) {
+        for (auto& u : units) {
+            u.start = blocks;
+            blocks += std::size_t(u.bt.blocks) * copies;
+        }
+        if (!blocks || blocks > 2048) cache = nullptr;
+    }
+    if (cache) {
+        // The worker can skip ticks. Only reuse pairs from an exact overlap of
+        // all corresponding history records, including times and camera matrices.
+        if (cache->history) {
+            for (shift = 0; shift < 17; ++shift)
+                if (!std::memcmp(cache->history->data(), c.history->data() + shift * 0x60, (18 - shift) * 0x60)) break;
+        }
+        if (cache->blocks.size() < blocks) cache->blocks.resize(blocks);
+        previous = cache->active;
+        cache->active = blocks;
+        cache->history = c.history;
+        cache->first = (cache->first + 17 - shift) % 17;
+    }
+    // With a short, warm trail, spawning threads and copying their output
+    // costs more than writing the vertices directly, even with one clone.
+    const bool direct = cache && (work < 4096 || (shift <= 1 && previous == blocks && blocks <= kDirectSparkBlocks));
+    if (direct && cache->quads) {
+        verts.reserve(verts.size() + 4 * cache->quads);
+        idx.reserve(idx.size() + 6 * cache->quads);
     }
     auto build = [&](Unit& u) {
         std::vector<SparkSegment> segs;
@@ -176,6 +232,27 @@ bool build_sparks(const ContactFx& c, const std::uint32_t cam914[4], std::vector
                     if (!particle_kept(level, particle_id(u.array, std::uint32_t(u.b), u.slot + std::uint32_t(4 * b + j)))) words[std::size_t(36 * b + j)] = dead;
         }
         const std::uint32_t rgba = std::uint32_t(u.bt.rgbaq);   // R G B A bytes (Q in the high word)
+        auto emit = [&](auto& dst, auto& indices, const std::uint32_t corners[4][3], const std::uint32_t s0[2], const std::uint32_t t0[2]) {
+            const std::uint32_t b0 = std::uint32_t(dst.size());
+            for (int v = 0; v < 4; ++v) {
+                b3gfx::Vertex o;
+                std::memset(&o, 0, sizeof o);
+                vm.world(corners[v], o.pos);
+                o.normal[1] = 1;
+                o.uv[0] = bitsf(s0[v >> 1]);
+                o.uv[1] = bitsf(t0[v & 1]);
+                o.rgba = rgba;
+                dst.push_back(o);
+            }
+            const std::uint32_t tri[6] = {b0, b0 + 1, b0 + 2, b0 + 2, b0 + 1, b0 + 3};
+            indices.insert(indices.end(), tri, tri + 6);
+        };
+        if (cache && !direct && u.start < previous) {
+            // A capacity hint only, stored at the first block of this batch.
+            const auto last = cache->blocks[u.start].last_quads;
+            u.v.reserve(4 * last);
+            u.i.reserve(6 * last);
+        }
         // extraparticles: each clone pass draws the batch again from a copy with every spark turned and moved (clone_blocks)
         std::vector<std::uint32_t> moved;
         for (int pass = 0; pass <= std::max(0, clones); ++pass) {
@@ -185,6 +262,47 @@ bool build_sparks(const ContactFx& c, const std::uint32_t cam914[4], std::vector
             clone_blocks(moved.data(), u.bt.blocks, (u.array << 24) ^ (std::uint32_t(u.b) << 23) ^ u.slot, pass);
             wp = moved.data();
         }
+        if (cache) {
+            const auto start = u.start + std::size_t(pass) * u.bt.blocks;
+            const auto* geometry = u.st->q[1];   // interval count, lifetime scale, width, gravity
+            for (int b = 0; b < u.bt.blocks; ++b) {
+                auto& block = cache->blocks[start + b];
+                const auto* input = wp + 36 * b;   // after level selection and any clone transform
+                const bool reuse = shift < u.intervals && start + b < previous && block.itop == u.bt.itop &&
+                                   !std::memcmp(block.geometry, geometry, sizeof block.geometry) &&
+                                   !std::memcmp(block.words, input, sizeof block.words);
+                if (!reuse) {
+                    block.itop = u.bt.itop;
+                    std::memcpy(block.geometry, geometry, sizeof block.geometry);
+                    std::memcpy(block.words, input, sizeof block.words);
+                }
+                for (int k = 0; k < (reuse ? shift : u.intervals); ++k) {
+                    auto& interval = block.interval[(cache->first + k) % 17];
+                    spark_segments(*u.st, k, u.bt.itop, input, 1, segs);
+                    interval.segments = int(segs.size());
+                    interval.quads = 0;
+                    if (segs.empty()) continue;
+                    spark_project(*u.st, k, segs, quads, nullptr, false);
+                    for (const auto& q : quads)
+                        std::memcpy(interval.corner[interval.quads++], q.corner, sizeof q.corner);
+                }
+            }
+            // Keep batch / pass / interval / block order, updating ST, colour
+            // and the inverse view even when every projected corner was reused.
+            for (int k = 0; k < u.intervals; ++k) {
+                std::uint32_t st_s[2], st_t[2];
+                spark_st(*u.st, k, st_s, st_t);
+                for (int b = 0; b < u.bt.blocks; ++b) {
+                    const auto& interval = cache->blocks[start + b].interval[(cache->first + k) % 17];
+                    u.segments += interval.segments;
+                    u.culled += interval.segments - interval.quads;
+                    u.quads += interval.quads;
+                    for (int j = 0; j < interval.quads; ++j)
+                        emit(direct ? verts : u.v, direct ? idx : u.i, interval.corner[j], st_s, st_t);
+                }
+            }
+            continue;
+        }
         for (int k = 0; k < u.intervals; ++k) {
             spark_segments(*u.st, k, u.bt.itop, wp, u.bt.blocks, segs);
             if (segs.empty()) continue;
@@ -193,27 +311,17 @@ bool build_sparks(const ContactFx& c, const std::uint32_t cam914[4], std::vector
             u.culled += int(culled.size());
             u.quads += int(quads.size());
             for (const SparkQuad& q : quads) {
-                const std::uint32_t b0 = std::uint32_t(u.v.size());
-                for (int v = 0; v < 4; ++v) {
-                    b3gfx::Vertex o;
-                    std::memset(&o, 0, sizeof o);
-                    vm.world(q.corner[v], o.pos);
-                    o.normal[1] = 1;
-                    o.uv[0] = bitsf(q.v[v].s);
-                    o.uv[1] = bitsf(q.v[v].t);
-                    o.rgba = rgba;
-                    u.v.push_back(o);
-                }
-                const std::uint32_t tri[6] = {b0, b0 + 1, b0 + 2, b0 + 2, b0 + 1, b0 + 3};
-                u.i.insert(u.i.end(), tri, tri + 6);
+                const std::uint32_t st_s[2] = {q.v[0].s, q.v[2].s}, st_t[2] = {q.v[0].t, q.v[1].t};
+                emit(u.v, u.i, q.corner, st_s, st_t);
             }
         }
         }
+        if (cache) cache->blocks[u.start].last_quads = std::uint32_t(u.quads);
     };
     // threads only for heavy ticks (a crash's tens of thousands of sparks): a few thousand block-intervals build in < 1 ms
     const unsigned hw = unsigned(std::max(1, b3port::usable_threads()));   // weakcpu: the processors this process may use
-    const unsigned nthreads = work >= 4096 && units.size() > 1 ? std::min<unsigned>({8u, std::max(1u, hw / 2), unsigned(units.size())}) : 1u;
-    if (work >= 4096) {   // weakcpu: the first heavy tick says how wide it was built (once a run)
+    const unsigned nthreads = !direct && work >= 4096 && units.size() > 1 ? std::min<unsigned>({8u, std::max(1u, hw / 2), unsigned(units.size())}) : 1u;
+    if (!direct && work >= 4096) {   // weakcpu: the first heavy tick says how wide it was built (once a run)
         static std::atomic<bool> told{false};
         if (!told.exchange(true))
             std::fprintf(stderr, "[b3live] sparks: a heavy tick (%zu units) built on %u thread%s (this process may use %u processors)\n",
@@ -240,6 +348,7 @@ bool build_sparks(const ContactFx& c, const std::uint32_t cam914[4], std::vector
         for (std::uint32_t i : u.i) idx.push_back(base + i);
         if (stats) { stats->segments += u.segments; stats->culled += u.culled; stats->quads += u.quads; }
     }
+    if (cache) cache->quads = (verts.size() - v0) / 4;
     return verts.size() > v0;
 }
 

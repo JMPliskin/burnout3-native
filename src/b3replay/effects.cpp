@@ -158,6 +158,8 @@ void Effects::clear() {
     for (auto& t : trail_) t = Trail{};
     scrape_ = Trail{};
     spark_ = Trail{};
+    spark_trail_ = {};
+    spark_worker_trail_.reset();
     b3port::settle(spark_job_);   // perf1: a worker's build is for the old buffers: dropped
     spark_job_ = {};
     spark_key_ = SparkKey{};   // perf1: the cached quads' buffers are gone
@@ -395,8 +397,14 @@ void Effects::draw_sparks(b3gfx::Device& dev, const FrameEffects& fx, std::vecto
     const ContactFx& c = fx.contact;
     const int clones = extra ? kExtraSparkClones : 0;   // extraparticles
     const int skey = sparks | (extra ? 8 : 0);          // (the cached quads' key: the level and EXTRA PARTICLES)
-    if (async_sparks) {   // perf1: the worker's finished build in, a new tick's build out; draw what is uploaded
-        if (spark_job_.valid() && b3port::future_done(spark_job_)) {   // (spawnsafe: a deferred one is built here)
+    // A one-tick delay leaves a gap behind a moving car. Keep the whole short
+    // scrape (including EXTRA PARTICLES) on this tick. Discard a superseded
+    // worker result without waiting for it or letting it replace a newer build.
+    const bool current = async_sparks && small_spark_trail(c, clones);
+    if (spark_job_.valid() && (current || !c.sparks_valid)) spark_job_key_.valid = false;
+    if (spark_job_.valid() && !spark_job_key_.valid && b3port::future_done(spark_job_)) spark_job_.get();
+    if (async_sparks && !current) {
+        if (spark_job_.valid() && spark_job_key_.valid && b3port::future_done(spark_job_)) {   // (spawnsafe: a deferred one is built here)
             SparkBuild b = spark_job_.get();
             spark_.verts.swap(b.verts);
             spark_.idx.swap(b.idx);
@@ -415,11 +423,13 @@ void Effects::draw_sparks(b3gfx::Device& dev, const FrameEffects& fx, std::vecto
             std::memcpy(cam, fx.spark_cam914, sizeof cam);
             const int level = sparks;
             if (!spark_worker_) spark_worker_ = std::make_unique<b3port::JobThread>();   // fxworkers
-            spark_job_ = spark_worker_->run([c, cam, level, clones]() {   // the tick's objects are shared_ptrs: copied, kept alive (spawnsafe; fxworkers: the kept thread)
+            // Capture the cache by value with the job, so moving or clearing a view is safe.
+            if (!spark_worker_trail_) spark_worker_trail_ = std::make_shared<SparkTrailCache>();
+            spark_job_ = spark_worker_->run([c, cam, level, clones, trail = spark_worker_trail_]() {   // the tick's objects are shared_ptrs: copied, kept alive (spawnsafe; fxworkers: the kept thread)
                 b3port::name_this_thread("fx sparks");   // split2p (the crash report)
                 SparkBuild b;
                 SparkStats ss;
-                b.ok = build_sparks(c, cam, b.verts, b.idx, &ss, level, clones);
+                b.ok = build_sparks(c, cam, b.verts, b.idx, &ss, level, clones, trail.get());
                 b.quads = ss.quads;
                 return b;
             });
@@ -428,7 +438,7 @@ void Effects::draw_sparks(b3gfx::Device& dev, const FrameEffects& fx, std::vecto
         spark_.verts.clear();
         spark_.idx.clear();
         SparkStats ss;
-        spark_cached_ = build_sparks(c, fx.spark_cam914, spark_.verts, spark_.idx, &ss, sparks, clones);
+        spark_cached_ = build_sparks(c, fx.spark_cam914, spark_.verts, spark_.idx, &ss, sparks, clones, current ? &spark_trail_ : nullptr);
         spark_quads_ = ss.quads;
         if (spark_cached_) {
             dev.update_vertex_buffer(spark_.vb, spark_.verts.data(), spark_.verts.size());

@@ -2452,8 +2452,8 @@ session recaptures them (then the effects appear in both).
 ### 19.9 Not done
 
 - Debris (VU1 0x475910). The particles are §19.10.
-- Sparks between ticks: the tick's quads are drawn until the next tick (exact at tick frames); a display-time f[0]
-  (`spark_frame_set` of the interpolated camera with BeginRender's 1/96 s shift rule) would move them smoothly.
+- Smooth interpolation of spark quads remains open. For continuous short scrapes, `frame_at` picks the nearer
+  recorded tick and its camera rows (§33.2). At exactly half a tick it keeps the earlier sample.
 - Capture size: the camera history (10.4 MB of roadrage1's +17.4 MB) could be rebuilt from its newest record per
   render (the check capture `B3PORT_SCENE_SPARK_CHECK=1` would prove the rebuild).
 - Scrape strips and sparks are post / pre-fog as the game orders them; the bloom and motion blur post passes (survey
@@ -4154,6 +4154,12 @@ fri1's F1 race, 2848 x 976, MSAA 4, `--profile` per frame (4 per tick), Windows 
   build runs on a worker and the last finished build is drawn until it is ready (at most a tick late): at 46500..47100
   CPU p95 6.33 -> 2.57 ms, rebuild frames 9.7-10.2 -> 2.2-2.8 ms (`B3PROFILE_ASYNC=1` with `--profile`). Offline replays,
   the bench and shots build synchronously.
+- Short scrapes can leave a visible gap at speed if the render thread draws the previous build. For a small,
+  single-array trail, `Effects::draw_sparks` builds the current sample inline, including any extra copies within the
+  work limit. A superseded worker result is discarded. Heavy crashes keep the worker. The two paths have separate
+  caches of unchanged trail segments. Switching to the next tick's spark sample requires consecutive histories
+  and the same camera. Camera cuts, split screen and motion-only frames keep the earlier sample. Other effects
+  retain their own timing.
 - Identity: 15 of 15 crash frames at fri1 46700..46980 (up to 54,000 quads, threads in use) byte-identical to main's
   b3replay.exe (`--offscreen --sweep`, 1280 x 720).
 

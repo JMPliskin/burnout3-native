@@ -9,6 +9,7 @@
 #define B3REPLAY_SPARKS_H
 
 #include <cstdint>
+#include <deque>
 #include <string>
 #include <vector>
 
@@ -22,6 +23,27 @@ struct SparkStats {
     int arrays = 0, banks = 0, segments = 0, quads = 0, culled = 0, intervals = 0;
 };
 
+// A single small normal spark bank that fits the current frame (no crash bank).
+bool small_spark_trail(const ContactFx& c, int clones = 0);
+
+// Per-view scratch for consecutive builds. Each block contains four sparks. Its
+// projected corners depend on two historical cameras, not the current view or texture.
+struct SparkTrailCache {
+    struct Interval {
+        std::uint32_t corner[4][4][3];
+        int segments, quads;
+    };
+    struct Block {
+        std::uint32_t words[36], itop, geometry[4], last_quads;
+        Interval interval[17];
+    };
+    // A crash can add many batches. Grow without moving existing blocks.
+    std::deque<Block> blocks;
+    std::size_t active = 0, quads = 0;
+    std::shared_ptr<const SparkHistory> history;
+    int first = 0;
+};
+
 // Builds the quads RenderPostFogEffects 0x261E00 -> CB3SparkRenderer draws for the tick (none unless the capture holds
 // the whole camera history this tick). `cam914` = camera record (+0x170, +0x174, +0x178, +0x168). Appends 4 vertices
 // and 6 indices per quad (corners A + n, A - n, B + n, B - n; ST and the ring's RGBA as the program / chain send them).
@@ -30,7 +52,7 @@ struct SparkStats {
 // by particle_kept below. Drawn only: the captured state is read, never changed.
 // extraparticles: `clones` > 0 draws each spark that many more times, turned and moved (clone_blocks).
 bool build_sparks(const ContactFx& c, const std::uint32_t cam914[4], std::vector<b3gfx::Vertex>& verts, std::vector<std::uint32_t>& idx,
-                  SparkStats* stats = nullptr, int level = 3, int clones = 0);
+                  SparkStats* stats = nullptr, int level = 3, int clones = 0, SparkTrailCache* cache = nullptr);
 
 // effects2: the particle effects' levels. A particle's identity (its array, bank and slot in the game's ring: the same number
 // for as long as the particle lives, from tick to tick and frame to frame) is mixed into 2 bits; High keeps every one, Medium

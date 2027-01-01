@@ -167,6 +167,8 @@ private:
         int level = 3;   // effects2: the level the quads were built at
         bool same(const ContactFx& c, const std::uint32_t cam[4], int level) const;
     } spark_key_;
+    SparkTrailCache spark_trail_;
+    std::shared_ptr<SparkTrailCache> spark_worker_trail_;   // only the single outstanding spark job may touch its contents
     bool spark_cached_ = false;
     int spark_quads_ = 0;
     struct SparkBuild { std::vector<b3gfx::Vertex> verts; std::vector<std::uint32_t> idx; int quads = 0; bool ok = false; };

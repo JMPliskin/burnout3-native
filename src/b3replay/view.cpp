@@ -443,11 +443,26 @@ Frame frame_at(const Timeline& tl, std::size_t i, double frac, bool interpolate,
         f.fx.coronas = a.coronas;
         f.fx.contact = a.contact;   // fx2 (below)
     }
-    // fx2: scrapes, sparks, popcorn (the tick's state, drawn as the tick's render drew them)
-    f.fx.spark_cam914[0] = a.trail_cam[5][0];   // camera record 0 +0x170, +0x174, +0x178, +0x168
-    f.fx.spark_cam914[1] = a.trail_cam[5][1];
-    f.fx.spark_cam914[2] = a.trail_cam[5][2];
-    f.fx.spark_cam914[3] = a.trail_cam[4][2];
+    // The car is already between ticks. Use the closer sample of a continuous short
+    // scrape, including its camera rows, without advancing smoke, debris or a crash.
+    // Require consecutive spark histories so a camera cut or reset keeps the old tick.
+    const bool next_sparks = !motion_only && f.alpha > 0.5f && a.effects_valid && b.effects_valid &&
+        a.effects_on && b.effects_on && !a.split && !b.split && a.contact.cam_index == b.contact.cam_index &&
+        small_spark_trail(a.contact) && small_spark_trail(b.contact) &&
+        !std::memcmp(a.contact.history->data(), b.contact.history->data() + 0x60, 17 * 0x60);
+    const auto& spark_tick = next_sparks ? b : a;
+    if (next_sparks) {
+        auto& dst = f.fx.contact;
+        const auto& src = b.contact;
+        dst.history = src.history;
+        for (int k = 0; k < 6; ++k) dst.sparks[k] = src.sparks[k];
+        std::memcpy(dst.spark_statics, src.spark_statics, sizeof dst.spark_statics);
+        std::memcpy(dst.spark_d1e31a20, src.spark_d1e31a20, sizeof dst.spark_d1e31a20);
+    }
+    f.fx.spark_cam914[0] = spark_tick.trail_cam[5][0];   // camera record 0 +0x170, +0x174, +0x178, +0x168
+    f.fx.spark_cam914[1] = spark_tick.trail_cam[5][1];
+    f.fx.spark_cam914[2] = spark_tick.trail_cam[5][2];
+    f.fx.spark_cam914[3] = spark_tick.trail_cam[4][2];
     // camera: between the tick where its current value appeared (k0) and the next change (k1); 2-tick frames move it
     // every second tick. A value held longer than `reach` ticks either way is shown as is.
     f.cam = a.cam;
