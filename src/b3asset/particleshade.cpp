@@ -228,11 +228,11 @@ bool ParticleVu::run(const std::uint8_t cam[kParticleCamBytes], const ParticleAr
         if (stats) stats->vertices += pk.v.size();
         out.push_back(std::move(pk));
     };
+    static const bool check = [] { const char* e = std::getenv("B3_PARTICLES_VU"); return e && !std::strcmp(e, "check"); }();
     const auto on_kick = [&](const VuMemory&, std::uint32_t itop, VifInterpreter::KickKind kind, std::uint32_t pc) {
         if (!ok) return;
         if (stats) ++stats->batches;
         const std::uint32_t start = kind == VifInterpreter::kMscnt ? vu.tpc : pc;
-        static const bool check = [] { const char* e = std::getenv("B3_PARTICLES_VU"); return e && !std::strcmp(e, "check"); }();
         if (check && prog_->aot) {   // (dev) the generated program on a copy, against the interpreter's run
             static VuMemory m2;
             m2 = vif.mem;
@@ -266,6 +266,7 @@ bool ParticleVu::run(const std::uint8_t cam[kParticleCamBytes], const ParticleAr
     // EndRender 0x254580: BASE 0, OFFSET 0xB4, MSCALF 0 (the program's set-up pass), then the camera rows 1017..1023
     {
         std::vector<std::uint8_t> s;
+        s.reserve(20 + 7 * 16);
         put32(s, 0x03000000);
         put32(s, 0x020000B4);
         put32(s, 0x15000000);
@@ -300,6 +301,7 @@ bool ParticleVu::run(const std::uint8_t cam[kParticleCamBytes], const ParticleAr
             const std::uint32_t cap = bk.capacity, n = (cap + 59) / 60;
             // the array's rows 1000..1016 [C DispatchArray 0x254340]
             std::vector<std::uint8_t> st;
+            st.reserve(8 + 17 * 16);
             put32(st, 0x01000101);
             put32(st, 0x6C1103E8);
             auto row = [&](const std::uint32_t r[4]) { for (int l = 0; l < 4; ++l) put32(st, r[l]); };
@@ -334,15 +336,20 @@ bool ParticleVu::run(const std::uint8_t cam[kParticleCamBytes], const ParticleAr
             const std::uint8_t* rec16 = bk.rec;
             const std::uint8_t* rec8 = rec16 + std::size_t(cap) * 16;
             const std::uint8_t* rec4 = rec8 + std::size_t(cap) * 8;
-            const std::size_t total = particle_bank_bytes(cap);
             const int passes = clone ? 1 + std::max(0, clones) : 1;   // extraparticles: the bank again per clone
-            if (!vif_stream_) {   // perfparticles2: the rows (V4-32, CL 1 WL 1) as the first chunk's stream starts with them,
-                                  // then per chunk: the records (V4-32), +8 bytes (V4-16, signed) and +4 (V4-8, unsigned), each
-                                  // every third quadword (CL 3 WL 1) from 0 / 1 / 2, their padding entries included; ITOP; MSCNT
+            // Only the matched particle program consumes this packed layout. Feed the original
+            // VIF stream (including UNPACK padding) to other images and to interpreter checks.
+            if (!vif_stream_ && native() && !check) {
+                // 0x46D750, pairs 0094..00a0: vf08.x = lifetime/2, vf08.w = time - vf08.x.
+                // The first CLIP of each pair (00fb, 010a, 0119) must set +X for FCGET & 0x7f
+                // to equal 0x40. Reject only records failing that necessary test, with VU rounding.
+                const auto half = b3fp::ref::mul(rd32(bs + 0x24), fbits(0.5f));
+                const auto mid = b3fp::ref::sub(time_override > -1e29f ? fbits(time_override) : rd32(h + 0x7C), half);
                 for (int pass = 0; pass < passes && ok; ++pass)
                 for (std::uint32_t i = 0; i < n && ok; ++i) {
                     const std::uint32_t cnt = i + 1 < n ? 60 : cap - (n - 1) * 60;
                     if (i == 0) v4_32(0x3E8, st.data() + 8, 17, 1);
+                    std::uint32_t slots[60], used = 0;
                     for (std::uint32_t k = 0; k < cnt; ++k) {
                         std::uint32_t q[4];
                         std::memcpy(q, rec16 + std::size_t(i) * 0x3C0 + 16 * k, 16);
@@ -353,33 +360,32 @@ bool ParticleVu::run(const std::uint8_t cam[kParticleCamBytes], const ParticleAr
                             clone(user, a, b, int(i * 60 + k), pass, f);
                             std::memcpy(q, f, 16);
                         }
-                        std::memcpy(&vif.mem.w[((3 * k) & 1023) * 4], q, 16);
+                        // Keep one rejected record in an empty chunk: ITOP must be nonzero.
+                        // Preserve the original slot numbers for keep and clone and retain every
+                        // chunk boundary so that pending GIF packets flush in the same order.
+                        if (used || k + 1 < cnt) {
+                            const auto delta = b3fp::ref::sub(mid, q[3]);
+                            if (!(bitsf(b3fp::ref::clamp(half)) > std::fabs(bitsf(b3fp::ref::clamp(delta))))) continue;
+                        }
+                        slots[used] = k;
+                        std::memcpy(&vif.mem.w[3 * used * 4], q, 16);
+                        ++used;
                     }
-                    const std::uint32_t c1 = (cnt + 1) & ~1u, c2 = (cnt + 3) & ~3u;
-                    const std::size_t avail8 = total - std::size_t(cap) * 16 - std::size_t(i) * 0x1E0;
-                    const std::size_t avail4 = total - std::size_t(cap) * 24 - std::size_t(i) * 0xF0;
                     const std::uint8_t* s8 = rec8 + std::size_t(i) * 0x1E0;
                     const std::uint8_t* s4 = rec4 + std::size_t(i) * 0xF0;
-                    for (std::uint32_t k = 0; k < c1; ++k) {
-                        std::uint32_t* q = &vif.mem.w[((1 + 3 * k) & 1023) * 4];
-                        for (int l = 0; l < 4; ++l) {
-                            const std::size_t at = 8 * k + 2 * std::size_t(l);
-                            const std::uint16_t h16 = static_cast<std::uint16_t>((at < avail8 ? s8[at] : 0) | (at + 1 < avail8 ? s8[at + 1] : 0) << 8);
-                            q[l] = static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::int16_t>(h16)));
-                        }
+                    for (std::uint32_t k = 0; k < used; ++k) {
+                        std::uint32_t* q = &vif.mem.w[(1 + 3 * k) * 4];
+                        std::int16_t lanes[4];
+                        std::memcpy(lanes, s8 + 8 * slots[k], 8);
+                        for (int l = 0; l < 4; ++l) q[l] = static_cast<std::uint32_t>(lanes[l]);
+                        for (int l = 0; l < 4; ++l) q[4 + l] = s4[4 * slots[k] + l];
                     }
-                    for (std::uint32_t k = 0; k < c2; ++k) {
-                        std::uint32_t* q = &vif.mem.w[((2 + 3 * k) & 1023) * 4];
-                        for (int l = 0; l < 4; ++l) {
-                            const std::size_t at = 4 * k + std::size_t(l);
-                            q[l] = at < avail4 ? s4[at] : 0u;
-                        }
-                    }
-                    itop = (cnt | (i + 1 == n ? 0x100u : 0u)) & 0x3FF;
+                    itop = used | (i + 1 == n ? 0x100u : 0u);
                     on_kick(vif.mem, itop, VifInterpreter::kMscnt, 0);
                 }
                 continue;
             }
+            const std::size_t total = particle_bank_bytes(cap);
             for (int pass = 0; pass < passes && ok; ++pass)
             for (std::uint32_t i = 0; i < n && ok; ++i) {
                 const std::uint32_t cnt = i + 1 < n ? 60 : cap - (n - 1) * 60;

@@ -2479,7 +2479,13 @@ per packet as the program sends it (no Z write, Z GEQUAL, MODULATE, CLAMP 5). Le
 
 Build change: the shipped renderer (libb3render.so / b3render.dll) now links the VU interpreter (`vu1.cpp`) and
 `particleshade.cpp`; the launcher and modtool still do not. A hand-written model checked against the interpreter (as for
-sparks) would remove that: not done. GS state: ALPHA_1 / TEST_1 are sent only with the first packet of a chunk; later packets draw with the state still set, so a packet without its own A+D inherits the previous one (before: alpha 0 = opaque, no test: hard-edged squares). Quads whose vertices all have RGBA alpha under 2 are dropped; one persistent vertex buffer (triangles expanded in index order) and a grow-only identity index buffer are updated once per tick. Dev log: `B3PORT_PARTICLE_LOG=1` prints one line per rebuilt tick (with its build time). Not checked against a
+sparks) would remove that: not done. GS state: ALPHA_1 / TEST_1 are sent only with the first packet of a chunk; later packets draw with the state still set, so a packet without its own A+D inherits the previous one (before: alpha 0 = opaque, no test: hard-edged squares). Quads whose vertices all have RGBA alpha under 2 are dropped.
+
+`Effects::draw_particles` uploads the shared vertices and triangle indices from each completed build in draw order.
+After the upload, the next job takes ownership of the two staging vectors and reuses their capacity. A pending
+job keeps its own storage if the view moves or the renderer clears its resources. Empty builds clear the draw list.
+
+Dev log: `B3PORT_PARTICLE_LOG=1` prints one line per rebuilt tick (with its build time). Not checked against a
 PS2 capture (none exists for these effects); the pictures were judged by eye. Limits: particles outside the game camera's
 frustum are culled by the program, so at ultrawide the edges lack them (as sparks).
 
@@ -2491,6 +2497,11 @@ the runs of one build): per pair the stall for the VF lanes it reads, FDIV / EFU
 CLIP, Q and P at their latencies, the VF ready times, XGKICK with its callback in the host's float environment, JR / JALR
 through a switch. The slot code is `tools/native/vu0_aot.py`'s (the VU0 programs' generator). `ParticleVu` runs it when the
 loaded image's SHA-256 is the one it was made from (`tools/render/vu1_aot_images.sha256`), else the interpreter.
+For the matched native program, the packed input path can skip records that fail the first lifetime test.
+It preserves the original slot numbers for level and clone decisions and keeps every chunk boundary, including
+one rejected record for an otherwise empty chunk so ITOP stays nonzero. The interpreter and comparison mode
+receive the full VIF stream.
+
 Switches: `B3_PARTICLES_VU=interp` (the interpreter), `=check` (both on every kick, the states and memories compared, the
 first differences printed). The check: `B3_PARTICLE_CAPTURE=<dir>` writes each build's inputs (`program.bin`, `NNNNNN.pcap`;
 game-derived: never in git), `tools/render/b3vucheck_particles <dir>` runs both on them and compares every packet and vertex

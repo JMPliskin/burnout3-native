@@ -164,8 +164,6 @@ void Effects::clear() {
     spark_cached_ = false;
     popcorn_ = Trail{};
     particle_ = Trail{};   // effects3: the buffers are gone: rebuilt at the next draw
-    particle_ident_ = b3gfx::kNone;
-    particle_ident_n_ = 0;
     particle_key_ = ParticleKey{};
     particle_draws_.clear();
     flash_ = Trail{};
@@ -546,37 +544,35 @@ void Effects::draw_particles(b3gfx::Device& dev, const FrameEffects& fx, std::ve
         for (int a = 0; a < 24; ++a) if (k.arrays[a] != want.arrays[a]) return false;
         return true;
     };
-    // the finished build into the persistent buffer: one upload, the triangles expanded in index order (drawn with a grow-only
-    // identity index buffer, no second copy pass); nothing is uploaded when no triangle is left
+    // Keep the worker's triangle order and draw ranges. Upload shared vertices once, as for popcorn.
     auto apply = [&](ParticleBuild& b) {
         particle_draws_.clear();
-        if (b.ok) {
-            for (const ParticleDraw& d : b.draws) particle_draws_.push_back({d.texture, d.alpha, d.test, d.first, d.count});
-            particle_flat_.clear();
-            particle_flat_.reserve(b.idx.size());
-            for (std::uint32_t i : b.idx) particle_flat_.push_back(b.verts[i]);
-            if (!particle_flat_.empty()) {
-                if (particle_flat_.size() > particle_ident_n_) {
-                    std::size_t n = std::max<std::size_t>(std::size_t(4096), particle_ident_n_ * 2);
-                    while (n < particle_flat_.size()) n *= 2;
-                    std::vector<std::uint32_t> id(n);
-                    for (std::size_t i = 0; i < n; ++i) id[i] = std::uint32_t(i);
-                    dev.update_index_buffer(particle_ident_, id.data(), id.size());
-                    particle_ident_n_ = n;
-                }
-                dev.update_vertex_buffer(particle_.vb, particle_flat_.data(), particle_flat_.size());
-            }
+        if (b.ok && !b.idx.empty()) {
+            dev.update_vertex_buffer(particle_.vb, b.verts.data(), b.verts.size());
+            dev.update_index_buffer(particle_.ib, b.idx.data(), b.idx.size());
+            particle_draws_.swap(b.draws);
         }
+        // The uploads have copied the data. Keep the two large allocations for the next tick.
+        particle_.verts.swap(b.verts);
+        particle_.idx.swap(b.idx);
         particle_prims_ = b.stats.quads + b.stats.triangles;
         static const bool log = std::getenv("B3PORT_PARTICLE_LOG") != nullptr;   // dev: one line per rebuilt tick with particles
         if (log && particle_prims_ > 0)
             std::fprintf(stderr, "particles: %lld us, %d quads, %d triangles, %zu draws, %llu kicks, %llu vertices, %llu unprojected-bad\n",
-                         b.us, b.stats.quads, b.stats.triangles, b.draws.size(), static_cast<unsigned long long>(b.stats.vu.kicks),
+                         b.us, b.stats.quads, b.stats.triangles, particle_draws_.size(), static_cast<unsigned long long>(b.stats.vu.kicks),
                          static_cast<unsigned long long>(b.stats.vu.vertices), static_cast<unsigned long long>(b.stats.vu.unprojected_bad));
     };
-    auto build = [pclones](ContactFx cc, bool cr, int sl, int dl, std::shared_ptr<b3asset::ParticleVu> vu, bool worker) {
-        if (worker) b3port::name_this_thread("fx particles");   // split2p (the crash report)
+    // Transfer ownership at submission. A pending job must survive a view swap or resource reset.
+    auto take_buffers = [&]() {
         ParticleBuild b;
+        b.verts.swap(particle_.verts);
+        b.idx.swap(particle_.idx);
+        b.verts.clear();
+        b.idx.clear();
+        return b;
+    };
+    auto build = [pclones](ContactFx cc, bool cr, int sl, int dl, std::shared_ptr<b3asset::ParticleVu> vu, bool worker, ParticleBuild b) {
+        if (worker) b3port::name_this_thread("fx particles");   // split2p (the crash report)
         const auto t0 = std::chrono::steady_clock::now();
         b.ok = build_particles(cc, cr, sl, dl, *vu, b.verts, b.idx, b.draws, &b.stats, pclones);
         b.us = static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -591,19 +587,21 @@ void Effects::draw_particles(b3gfx::Device& dev, const FrameEffects& fx, std::ve
         if (!same(particle_key_) && !particle_job_.valid()) {
             particle_job_key_ = want;
             if (!particle_worker_) particle_worker_ = std::make_unique<b3port::JobThread>();   // fxworkers
-            particle_job_ = particle_worker_->run([build, c, crash, smoke_lv, debris_lv, vu = particle_vu_] { return build(c, crash, smoke_lv, debris_lv, vu, true); });   // (spawnsafe; fxworkers: the kept thread)   // the tick's objects and the VU are shared_ptrs: copied, kept alive
+            particle_job_ = particle_worker_->run([build, c, crash, smoke_lv, debris_lv, vu = particle_vu_, b = take_buffers()]() mutable {
+                return build(c, crash, smoke_lv, debris_lv, vu, true, std::move(b));
+            });
         }
     } else if (!same(particle_key_)) {   // offscreen: the tick's own build, in place (deterministic shots)
-        ParticleBuild b = build(c, crash, smoke_lv, debris_lv, particle_vu_, false);
+        ParticleBuild b = build(c, crash, smoke_lv, debris_lv, particle_vu_, false, take_buffers());
         apply(b);
         particle_key_ = want;
     }
     if (stats) stats->particles = particle_prims_;
-    for (const PDraw& pd : particle_draws_) {
+    for (const ParticleDraw& pd : particle_draws_) {
         const b3gfx::TextureId tex = texture(dev, pd.texture);
         b3gfx::DrawItem d;
         d.vertices = particle_.vb;
-        d.indices = particle_ident_;
+        d.indices = particle_.ib;
         d.first_index = pd.first;
         d.index_count = pd.count;
         d.texture = tex;

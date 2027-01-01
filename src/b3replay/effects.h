@@ -176,10 +176,7 @@ private:
     Trail popcorn_;               // fx2: every popcorn sprite of the frame (one draw per array)
     // effects3: the particle quads depend on the tick only (its captured arrays and camera record), so they are built and
     // uploaded once per tick; the key keeps the tick's objects alive
-    Trail particle_;                      // staging (verts / idx) of the tick's build; vb is the one persistent vertex buffer
-    b3gfx::BufferId particle_ident_ = b3gfx::kNone;   // 0, 1, 2 ...: the index buffer the flat (expanded) vertices are drawn with, grown only
-    std::size_t particle_ident_n_ = 0;
-    std::vector<b3gfx::Vertex> particle_flat_;
+    Trail particle_;   // persistent GPU buffers and the last build's spare vertex and index storage
     // split2p (a Windows crash in a split-screen race: Vu1::run on the particle worker): on the heap, shared with the running
     // build. Split screen swaps the two views' Effects every frame (View::swap_view2); a worker given &member saw the other
     // view's VU at that address, or its program pointer moved out mid-swap (null). The object now moves with its future.
@@ -205,9 +202,7 @@ private:
     // fxworkers (P4): the two jobs' threads, kept for the effects' life (one thread each, not one per tick; spawn.h); made
     // at the first job, and moved with the effects (split screen swaps two views': a pending job's thread goes along)
     std::unique_ptr<b3port::JobThread> spark_worker_, particle_worker_;
-    std::vector<std::pair<std::uint32_t, std::uint32_t>> particle_ranges_;
-    struct PDraw { std::string texture; std::uint64_t alpha = 0, test = 0; std::uint32_t first = 0, count = 0; };
-    std::vector<PDraw> particle_draws_;
+    std::vector<ParticleDraw> particle_draws_;
     int particle_prims_ = 0;
     Trail flash_;                 // the explosion flash's quad
     Trail fade_;                  // issue #17: the effects manager's fade's quad
