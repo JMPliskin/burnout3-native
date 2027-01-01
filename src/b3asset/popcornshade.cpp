@@ -12,6 +12,7 @@ namespace b3asset {
 
 namespace {
 namespace fr = b3fp::ref;
+namespace v4 = b3fp::vufast4;
 // perffx (audit §2.4, 2026-12-17): the per-vertex functions' VU operations in hardware -- b3fp::vufast (each value
 // b3fp::ref's bit for bit under Ps2FloatEnv: test_vufloat), inside a PsEnv scope; the per-frame set-up (the EE FPU's
 // divides round to nearest: fpu_div) stays on ref in the host's own environment
@@ -202,6 +203,8 @@ PopcornSetup popcorn_setup(const PopcornVuStatic& st) {
 void popcorn_particles(const PopcornSetup& s, const u32* blocks, int nblocks, const u32* stale_p1, std::vector<PopcornParticle>& out) {
     const PsEnv ps_env_;
     out.clear();
+    v4::V4 c0{};
+    if (v4::simd()) c0 = v4::add_vs_r(s.c0, kZero, 15);
     for (int b = 0; b < nblocks; ++b) {
         const u32* B = blocks + 36 * b;
         for (int j = 0; j < 4; ++j) {
@@ -214,14 +217,22 @@ void popcorn_particles(const PopcornSetup& s, const u32* blocks, int nblocks, co
             const u32* V = B + 8 + 8 * j;
             PopcornParticle q;
             q.index = 4 * b + j;
-            for (int l = 0; l < 4; ++l) {
-                u32 acc = fv::mul(P[l], kOne);                   // mulaw ACC, p, vf00w
-                acc = fv::msub(acc, V[l], a);                    // msubax ACC, v, a
-                q.pos[l] = fv::madd(acc, s.grav[l], sq);
+            if (v4::simd()) {
+                // Same order as the VU, including the fourth (bounce) lane and both rounded products.
+                auto acc = v4::mul_vs_r(P, kOne, 15);
+                acc = v4::msub_vs_r(acc, V, a, 15);
+                v4::v4_store(q.pos, v4::madd_vs_r(acc, s.grav, sq, 15));
+            } else {
+                for (int l = 0; l < 4; ++l) {
+                    u32 acc = fv::mul(P[l], kOne);                   // mulaw ACC, p, vf00w
+                    acc = fv::msub(acc, V[l], a);                    // msubax ACC, v, a
+                    q.pos[l] = fv::madd(acc, s.grav[l], sq);
+                }
             }
             q.pos[1] = fv::max(q.pos[1], q.pos[3]);              // 0x004F maxw.y
             q.age2 = fv::add(kZero, sq);                         // 0x005C addx.z (the stored z lane)
-            for (int l = 0; l < 4; ++l) q.colour[l] = fv::madd(fv::add(s.c0[l], kZero), s.dc[l], q.age2);   // 0x0095/0x0096
+            if (v4::simd()) v4::v4_store(q.colour, v4::madd_vs_r(c0, s.dc, q.age2, 15));
+            else for (int l = 0; l < 4; ++l) q.colour[l] = fv::madd(fv::add(s.c0[l], kZero), s.dc[l], q.age2);   // 0x0095/0x0096
             out.push_back(q);
         }
     }
@@ -243,38 +254,48 @@ PopcornStState popcorn_st_start(const PopcornSetup& s) {
 float popcorn_view_half_extent(const PopcornSetup& s, float depth) { return bitsf(s.size) * std::sqrt(std::fabs(depth)); }
 
 void popcorn_project(const PopcornSetup& s, const std::vector<PopcornParticle>& parts, PopcornStState& st,
-                     std::vector<PopcornSprite>& out, std::vector<int>* culled) {
+                     std::vector<PopcornSprite>& out, std::vector<int>* culled, bool st_only) {
     const PsEnv ps_env_;
     out.clear();
     if (culled) culled->clear();
+    v4::V4 origin{};
+    if (v4::simd()) origin = v4::mul_vs_r(s.row[3], kOne, 15);
     bool first = true;
     for (const PopcornParticle& q : parts) {
         PopcornSprite sp;
         sp.index = q.index;
-        for (int l = 0; l < 4; ++l) {
-            u32 acc = fv::mul(s.row[3][l], kOne);                // 0x0054 mulaw ACC, vf31, vf00w
-            acc = fv::madd(acc, s.row[0][l], q.pos[0]);
-            acc = fv::madd(acc, s.row[1][l], q.pos[1]);
-            sp.clip[l] = fv::madd(acc, s.row[2][l], q.pos[2]);
+        if (v4::simd()) {
+            auto acc = v4::madd_vs_r(origin, s.row[0], q.pos[0], 15);
+            acc = v4::madd_vs_r(acc, s.row[1], q.pos[1], 15);
+            v4::v4_store(sp.clip, v4::madd_vs_r(acc, s.row[2], q.pos[2], 15));
+        } else {
+            for (int l = 0; l < 4; ++l) {
+                u32 acc = fv::mul(s.row[3][l], kOne);                // 0x0054 mulaw ACC, vf31, vf00w
+                acc = fv::madd(acc, s.row[0][l], q.pos[0]);
+                acc = fv::madd(acc, s.row[1][l], q.pos[1]);
+                sp.clip[l] = fv::madd(acc, s.row[2][l], q.pos[2]);
+            }
         }
         if (clip_bits(sp.clip)) {                                // 0x005B clipw, 0x005F fcand 0x3F
             if (culled) culled->push_back(q.index);
             continue;
         }
-        const u32 d = sp.clip[3];
-        const u32 P = fv::vu_div(kOne, d), Q = fv::vu_sqrt(d);  // 0x008E ercpr, sqrt
-        u32 fk[4];
-        popcorn_fade(s, d, fk);
-        for (int l = 0; l < 4; ++l) sp.rgba[l] = ftoi(fv::mul(fk[l], q.colour[l]), 0);   // 0x009A mul, 0x00A3 ftoi0
-        u32 c[2][3];
-        for (int l = 0; l < 2; ++l) {
-            const u32 acc = fv::mul(s.half_scale[l], sp.clip[l]);   // 0x0097 mula.xy
-            c[0][l] = fv::msub(acc, s.half_px[l], Q);               // 0x0098 msubq
-            c[1][l] = fv::madd(acc, s.half_px[l], Q);               // 0x0099 maddq
+        if (!st_only) {
+            const u32 d = sp.clip[3];
+            const u32 P = fv::vu_div(kOne, d), Q = fv::vu_sqrt(d);  // 0x008E ercpr, sqrt
+            u32 fk[4];
+            popcorn_fade(s, d, fk);
+            for (int l = 0; l < 4; ++l) sp.rgba[l] = ftoi(fv::mul(fk[l], q.colour[l]), 0);   // 0x009A mul, 0x00A3 ftoi0
+            u32 c[2][3];
+            for (int l = 0; l < 2; ++l) {
+                const u32 acc = fv::mul(s.half_scale[l], sp.clip[l]);   // 0x0097 mula.xy
+                c[0][l] = fv::msub(acc, s.half_px[l], Q);               // 0x0098 msubq
+                c[1][l] = fv::madd(acc, s.half_px[l], Q);               // 0x0099 maddq
+            }
+            c[0][2] = c[1][2] = fv::add(kZero, s.zscale);               // 0x008A/0x008B addz.z
+            for (int k = 0; k < 2; ++k)
+                for (int l = 0; l < 3; ++l) sp.xyz[k][l] = u32(ftoi(fv::madd(fv::add(s.shift[l], kZero), c[k][l], P), 4));   // 0x009E..0x00A5
         }
-        c[0][2] = c[1][2] = fv::add(kZero, s.zscale);               // 0x008A/0x008B addz.z
-        for (int k = 0; k < 2; ++k)
-            for (int l = 0; l < 3; ++l) sp.xyz[k][l] = u32(ftoi(fv::madd(fv::add(s.shift[l], kZero), c[k][l], P), 4));   // 0x009E..0x00A5
         if (first) {                                             // 0x009B: the prologue's flip
             for (int l = 0; l < 2; ++l) st.vf21[l] = fv::sub(s.st_base[l], st.vf21[l]);
             first = false;

@@ -144,8 +144,10 @@ struct PopcornStState {
 };
 PopcornStState popcorn_st_start(const PopcornSetup& s);   // per array: vf21 = S14.xy, GS ST = 0 (Render's A+D ST)
 // Pairs 0x0054..0x00C9: clip test and sprites, in the order the program packs them.
+// The native renderer needs only visibility and the texture pattern. Its
+// camera supplies the final colour and screen positions.
 void popcorn_project(const PopcornSetup& s, const std::vector<PopcornParticle>& parts, PopcornStState& st,
-                     std::vector<PopcornSprite>& out, std::vector<int>* culled = nullptr);
+                     std::vector<PopcornSprite>& out, std::vector<int>* culled = nullptr, bool st_only = false);
 
 // ---- VIF streams (DMA tags dropped), for the interpreter check ----
 std::vector<std::uint8_t> popcorn_vif_static(const PopcornVuStatic& st);

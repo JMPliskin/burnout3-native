@@ -38,6 +38,7 @@ src/b3asset/hdpack.cpp t_rows host -- HD decode threads
 src/b3asset/hdpack.cpp t_apply_depth host -- HdTextures::apply nesting on a renderer / loader / worker thread (loadcache)
 src/b3asset/xboxtex.cpp buf transient -- a name formatted and used at once
 src/b3gfx/b3gfx_sdl.cpp t_sd host -- renderer
+src/b3replay/sparks.cpp transforms host -- renderer worker's per-slot clone coefficients, independent of guest state
 src/b3replay/trafficfade.cpp g_memo host -- renderer's traffic fade memo
 src/native/platform_threads.cpp t_ctx switch -- the running guest thread's context
 src/native/script_mods.cpp g_running guest -- the running script (script_mods.cpp script_running)

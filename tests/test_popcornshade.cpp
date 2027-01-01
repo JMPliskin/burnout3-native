@@ -4,6 +4,7 @@
 #include "test.h"
 
 #include <cmath>
+#include <cstring>
 #include <vector>
 
 #include "b3asset/export.h"
@@ -98,6 +99,20 @@ TEST(popcorn_program_model) {
     std::vector<int> culled;
     b3asset::PopcornStState st = b3asset::popcorn_st_start(s);
     b3asset::popcorn_project(s, parts, st, spr, &culled);
+    // The renderer only consumes the surviving indices and ST. Check the
+    // state passed on to the next batch too, including a culled particle.
+    auto uv = b3asset::popcorn_st_start(s);
+    std::vector<b3asset::PopcornSprite> visible;
+    std::vector<int> skipped;
+    b3asset::popcorn_project(s, parts, uv, visible, &skipped, true);
+    CHECK(skipped == culled);
+    CHECK(visible.size() == spr.size());
+    for (std::size_t k = 0; k < visible.size() && k < spr.size(); ++k) {
+        CHECK(visible[k].index == spr[k].index);
+        CHECK(std::memcmp(visible[k].st, spr[k].st, sizeof spr[k].st) == 0);
+    }
+    CHECK(std::memcmp(uv.vf21, st.vf21, sizeof st.vf21) == 0);
+    CHECK(std::memcmp(uv.gs, st.gs, sizeof st.gs) == 0);
     CHECK(culled.size() == 1 && culled[0] == 5);
     CHECK(spr.size() == 10);
     if (spr.size() < 3) return;

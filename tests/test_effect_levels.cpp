@@ -287,6 +287,40 @@ TEST(popcorn_sprites_per_level) {
         const auto ce = centres(ve);
         for (const auto& k : ch) CHECK(ce.count(k) == 1);
     }
+    // A single batch makes the copies contiguous. Compare each to the general
+    // transform, reusing a slot with a different velocity and switching arrays.
+    // The texture pattern intentionally carries over between copies.
+    const u32 four = 4;
+    std::memcpy(st->head + 0x24, &four, 4);
+    c.popcorn[0].reset();
+    for (int array : {0, 3, 0}) {
+        c.popcorn[array] = st;
+        rec[8] = t::fbits(t::bitsf(rec[8]) + 0.25f);
+        std::memcpy(st->rec.data(), rec.data(), 0x90);
+        auto draw = [&](int copies) {
+            std::vector<b3gfx::Vertex> v;
+            std::vector<u32> idx;
+            std::vector<b3replay::PopcornDraw> draws;
+            b3replay::build_popcorn(c, game, trail_cam, 10.0f, view, v, idx, draws, 3, copies);
+            return v;
+        };
+        const int copies = b3replay::kExtraPopcornClones + 1;   // last one takes the uncached path
+        const auto all = draw(copies);
+        CHECK(all.size() == std::size_t(16 * (1 + copies)));
+        for (int k = 1; k <= copies; ++k) {
+            u32 block[36];
+            std::memcpy(block, rec.data(), sizeof block);
+            b3replay::clone_blocks(block, 1, (u32(array) << 24) ^ (2u << 22), k);
+            std::memcpy(st->rec.data(), block, sizeof block);
+            const auto one = draw(0);
+            CHECK(one.size() == 16);
+            for (std::size_t i = 0; i < one.size() && 16 * k + i < all.size(); ++i) {
+                CHECK(std::memcmp(one[i].pos, all[16 * k + i].pos, sizeof one[i].pos) == 0);
+                CHECK(one[i].rgba == all[16 * k + i].rgba);
+            }
+        }
+        c.popcorn[array].reset();
+    }
 }
 
 // extraparticles: EXTRA PARTICLES' copies of the 0x90 record blocks (sparks, popcorn)

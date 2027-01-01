@@ -86,20 +86,38 @@ float clone_unit(std::uint32_t id, int clone, int lane) {
     return float(h & 0xFFFFFFu) / float(0x7FFFFF) - 1.0f;
 }
 
+namespace {
+// A copy's direction, speed and offsets depend only on its slot and copy number.
+// Never cache a position, velocity, camera or time from a crash.
+struct CloneTransform {
+    float ca, sa, scale, dx, dz;
+
+    CloneTransform(std::uint32_t id, int clone) {
+        const float ang = kCloneSpread * clone_unit(id, clone, 0);
+        ca = std::cos(ang);
+        sa = std::sin(ang);
+        scale = 1.0f + 0.2f * clone_unit(id, clone, 1);
+        dx = kCloneOffset * clone_unit(id, clone, 2);
+        dz = kCloneOffset * clone_unit(id, clone, 3);
+    }
+
+    void apply(std::uint32_t* p) const {
+        auto* v = p + 4;
+        const float vx = bitsf(v[0]), vz = bitsf(v[2]);
+        v[0] = fbits((vx * ca - vz * sa) * scale);
+        v[2] = fbits((vx * sa + vz * ca) * scale);
+        p[0] = fbits(bitsf(p[0]) + dx);
+        p[2] = fbits(bitsf(p[2]) + dz);
+    }
+};
+}  // namespace
+
 void clone_blocks(std::uint32_t* words, int blocks, std::uint32_t base, int clone) {
     for (int b = 0; b < blocks; ++b)
         for (int j = 0; j < 4; ++j) {
             std::uint32_t* w = words + 36 * b;
-            if (bitsf(w[j]) <= -9000.0f) continue;   // never used / dropped: stays dead
-            const std::uint32_t id = base + std::uint32_t(4 * b + j);
-            std::uint32_t* p = w + 4 + 8 * j;
-            std::uint32_t* v = w + 8 + 8 * j;
-            const float ang = kCloneSpread * clone_unit(id, clone, 0), sc = 1.0f + 0.2f * clone_unit(id, clone, 1);
-            const float ca = std::cos(ang), sa = std::sin(ang), vx = bitsf(v[0]), vz = bitsf(v[2]);
-            v[0] = fbits((vx * ca - vz * sa) * sc);
-            v[2] = fbits((vx * sa + vz * ca) * sc);
-            p[0] = fbits(bitsf(p[0]) + kCloneOffset * clone_unit(id, clone, 2));
-            p[2] = fbits(bitsf(p[2]) + kCloneOffset * clone_unit(id, clone, 3));
+            if (bitsf(w[j]) <= -9000.0f) continue;
+            CloneTransform(base + std::uint32_t(4 * b + j), clone).apply(w + 4 + 8 * j);
         }
 }
 
@@ -243,6 +261,32 @@ bool build_sparks(const ContactFx& c, const std::uint32_t cam914[4], std::vector
     return verts.size() > v0;
 }
 
+namespace {
+void clone_popcorn(std::uint32_t* words, const b3asset::PopcornBatch& b, int array, int pass) {
+    const auto base = (std::uint32_t(array) << 24) ^ (2u << 22);
+    const auto start = std::uint32_t(b.first) * 4u;
+    const auto end = start + std::uint32_t(b.blocks) * 4u;
+    // The four stock arrays have at most 900 slots each. Bound each worker's
+    // storage and keep the general path for larger arrays or more copies.
+    constexpr unsigned kCachedSlots = 900;
+    if (end > kCachedSlots || pass > kExtraPopcornClones) {
+        clone_blocks(words, b.blocks, base ^ start, pass);
+        return;
+    }
+    static thread_local std::vector<CloneTransform> transforms[4][kExtraPopcornClones];
+    auto& bank = transforms[array][pass - 1];
+    if (bank.empty()) bank.reserve(kCachedSlots);
+    while (bank.size() < end) bank.emplace_back(base + std::uint32_t(bank.size()), pass);
+    for (int i = 0; i < b.blocks; ++i) {
+        auto* w = words + 36 * i;
+        for (int j = 0; j < 4; ++j) {
+            if (bitsf(w[j]) <= -9000.0f) continue;
+            bank[start + 4 * i + j].apply(w + 4 + 8 * j);
+        }
+    }
+}
+}  // namespace
+
 int build_popcorn(const ContactFx& c, const Camera& game, const std::uint32_t trail_cam[10][4], float now, const Camera& view,
                   std::vector<b3gfx::Vertex>& verts, std::vector<std::uint32_t>& idx, std::vector<PopcornDraw>& draws, int level, int clones) {
     using namespace b3asset;
@@ -268,6 +312,7 @@ int build_popcorn(const ContactFx& c, const Camera& game, const std::uint32_t tr
     int sprites = 0;
     std::vector<PopcornParticle> parts;
     std::vector<PopcornSprite> spr;
+    std::vector<std::uint32_t> words;
     for (int a = 0; a < 4; ++a) {
         const auto& s = c.popcorn[a];
         if (!s) continue;
@@ -286,17 +331,19 @@ int build_popcorn(const ContactFx& c, const Camera& game, const std::uint32_t tr
         PopcornStState st = popcorn_st_start(su);
         for (const PopcornBatch& b : popcorn_batches(capy)) {
             if (std::size_t(b.first + b.blocks) * 0x90 > s->rec.size()) continue;
-            std::vector<std::uint32_t> words(std::size_t(b.blocks) * 36);
+            words.resize(std::size_t(b.blocks) * 36);
             for (int pass = 0; pass <= std::max(0, clones); ++pass) {   // extraparticles: the clone passes (clone_blocks)
             std::memcpy(words.data(), s->rec.data() + std::size_t(b.first) * 0x90, words.size() * 4);
-            if (pass > 0) clone_blocks(words.data(), b.blocks, (std::uint32_t(a) << 24) ^ (2u << 22) ^ (std::uint32_t(b.first) * 4u), pass);
+            if (pass > 0) clone_popcorn(words.data(), b, a, pass);
             parts.clear();
             popcorn_particles(su, words.data(), b.blocks, nullptr, parts);   // nullptr: each particle at its own position
-            if (parts.empty()) continue;
+            if (parts.empty()) break;   // clones change position and velocity, never spawn times
             // the program's ST pattern (alternating corners; the first sprite of each later batch one texel) for the
             // game camera's sprite order; a particle the game camera culled keeps (0,0)-(1,1)
             spr.clear();
-            popcorn_project(su, parts, st, spr, nullptr);
+            popcorn_project(su, parts, st, spr, nullptr, true);
+            // Projection can remove entries but preserves the particle order.
+            std::size_t next = 0;
             for (const PopcornParticle& q : parts) {
                 if (level < 3 && !particle_kept(level, particle_id(std::uint32_t(a), 2u, std::uint32_t(b.first) * 4u + std::uint32_t(q.index)))) continue;   // effects2
                 float pos[3] = {bitsf(q.pos[0]), bitsf(q.pos[1]), bitsf(q.pos[2])};
@@ -312,8 +359,12 @@ int build_popcorn(const ContactFx& c, const Camera& game, const std::uint32_t tr
                     rgba |= std::uint32_t(iv & 0xFF) << (8 * ch);                                                      // low 8 bits
                 }
                 float s0 = 0, t0 = 0, s1 = 1, t1 = 1;
-                for (const PopcornSprite& g : spr)
-                    if (g.index == q.index) { s0 = bitsf(g.st[0][0]); t0 = bitsf(g.st[0][1]); s1 = bitsf(g.st[1][0]); t1 = bitsf(g.st[1][1]); break; }
+                while (next < spr.size() && spr[next].index < q.index) ++next;
+                if (next < spr.size() && spr[next].index == q.index) {
+                    const auto& g = spr[next++];
+                    s0 = bitsf(g.st[0][0]); t0 = bitsf(g.st[0][1]);
+                    s1 = bitsf(g.st[1][0]); t1 = bitsf(g.st[1][1]);
+                }
                 const float h = level < 3 ? popcorn_view_half_extent(su, depth) * debris_size_scale(level) : popcorn_view_half_extent(su, depth);   // effects2
                 const float cs[4][2] = {{-1, 1}, {1, 1}, {-1, -1}, {1, -1}};   // TL, TR, BL, BR
                 const float uv[4][2] = {{s0, t0}, {s1, t0}, {s0, t1}, {s1, t1}};
